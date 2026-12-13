@@ -1,7 +1,7 @@
 # Streamlit dashboard image. Build one app per image:
 #   docker build --build-arg APP_DIR=investment_desk -t investment-desk .
 # Runs as non-root; the app directory is selected at build time.
-FROM python:3.12-slim AS runtime
+FROM python:3.13-slim AS runtime
 ARG APP_DIR=investment_desk
 ENV PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 APP_DIR=${APP_DIR}
 WORKDIR /app
