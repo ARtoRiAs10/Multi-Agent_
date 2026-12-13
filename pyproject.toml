@@ -12,7 +12,7 @@ license = { file = "LICENSE" }
 dependencies = [
   "requests>=2.32,<3",
   "streamlit>=1.35,<2",
-  "plotly>=5.20,<7",
+  "plotly>=5.20,<8",
   "pandas>=2.0,<4",
 ]
 
