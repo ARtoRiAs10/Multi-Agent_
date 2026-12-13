@@ -1,0 +1,47 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+      - name: Lint (ruff)
+        run: ruff check .
+      - name: Format check (ruff format)
+        run: ruff format --check .
+      - name: Type check (shared package; see AUDIT.md re duplicate agents.py names)
+        run: mypy shared
+      - name: Test (offline, stubbed LLM - no network/secrets needed)
+        run: pytest
+      - name: Smoke-run all three CLIs in mock mode
+        env:
+          OPENROUTER_API_KEY: ""
+        run: |
+          python investment_desk/agents.py ACME --output /tmp/investment_result.json
+          python marketing_sales_multiagent/agents.py --output /tmp/marketing_result.json
+          python feature_dev_multiagent/agents.py --output /tmp/feature_dev_result.json --max-iterations 1
+      - name: Dependency audit
+        run: pip-audit -r requirements.txt
+  secret-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
