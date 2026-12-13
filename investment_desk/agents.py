@@ -20,17 +20,43 @@ Run:
     python agents.py ACME
 """
 
-import sys
+import argparse
 import json
+import math
 import re
-from dataclasses import dataclass, field
-from llm_client import LLMClient
+import statistics
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+
 import market_data_source
+from llm_client import LLMClient, extract_json_value
+
+TICKER_RE = re.compile(r"^[A-Z0-9.\-]{1,12}$")
+
+
+def normalize_ticker(ticker: str) -> str:
+    """Validate/normalize a ticker symbol; the only user-input entry point."""
+    normalized = str(ticker).strip().upper()
+    if not TICKER_RE.match(normalized):
+        raise ValueError(f"invalid ticker symbol: {ticker!r}")
+    return normalized
+
+
+def compute_volatility(closes: list[float]) -> float:
+    """Population stdev of daily returns; 0.0 for degenerate input (no div-by-zero)."""
+    closes = [float(c) for c in closes if c and float(c) > 0]
+    if len(closes) < 2:
+        return 0.0
+    returns = [(closes[i] - closes[i - 1]) / closes[i - 1] for i in range(1, len(closes))]
+    vol = statistics.pstdev(returns) if len(returns) > 1 else 0.0
+    return vol if math.isfinite(vol) else 0.0
 
 
 # ---------------------------------------------------------------------------
 # Shared memory (blackboard) + message bus
 # ---------------------------------------------------------------------------
+
 
 class Blackboard:
     def __init__(self):
@@ -66,13 +92,29 @@ class MessageBus:
 # ---------------------------------------------------------------------------
 
 MARKET_TOOLS = [
-    {"name": "get_price_history", "description": "Get recent daily close prices and volume for a ticker.",
-     "input_schema": {"type": "object", "properties": {"ticker": {"type": "string"}}, "required": ["ticker"]}},
+    {
+        "name": "get_price_history",
+        "description": "Get recent daily close prices and volume for a ticker.",
+        "input_schema": {
+            "type": "object",
+            "properties": {"ticker": {"type": "string"}},
+            "required": ["ticker"],
+        },
+    },
 ]
 
 FUNDAMENTALS_TOOLS = [
-    {"name": "get_financials", "description": "Get key financial statement metrics for a ticker (revenue, margins, debt, cash flow).",
-     "input_schema": {"type": "object", "properties": {"ticker": {"type": "string"}}, "required": ["ticker"]}},
+    {
+        "name": "get_financials",
+        "description": (
+            "Get key financial statement metrics for a ticker (revenue, margins, debt, cash flow)."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {"ticker": {"type": "string"}},
+            "required": ["ticker"],
+        },
+    },
 ]
 
 
@@ -93,7 +135,9 @@ def run_market_data_agent(llm: LLMClient, ticker: str, bb: Blackboard, bus: Mess
     def executor(name, tool_input):
         return json.dumps(market_data_source.get_price_history(tool_input.get("ticker", ticker)))
 
-    summary, _ = llm.run_tool_loop(MARKET_SYSTEM, f"Ticker: {ticker}", MARKET_TOOLS, executor, max_turns=3)
+    summary, _ = llm.run_tool_loop(
+        MARKET_SYSTEM, f"Ticker: {ticker}", MARKET_TOOLS, executor, max_turns=3
+    )
     bb.write(ticker, "market_summary", summary)
     bus.post(Message("MarketDataAgent", ticker, "market_summary", {"summary": summary}))
     return summary
@@ -103,7 +147,7 @@ def run_market_data_agent(llm: LLMClient, ticker: str, bb: Blackboard, bus: Mess
 # Fundamentals Agent
 # ---------------------------------------------------------------------------
 
-FUNDAMENTALS_SYSTEM = """You are the Fundamentals Agent. Use get_financials to pull financial statement
+FUNDAMENTALS_SYSTEM = """You are the Fundamentals Agent. Use get_financials to pull financial
 data for the ticker, then summarize financial health (growth, margins,
 leverage, cash generation) in 2-4 sentences. Respond with ONLY that summary text."""
 
@@ -115,7 +159,9 @@ def run_fundamentals_agent(llm: LLMClient, ticker: str, bb: Blackboard, bus: Mes
     def executor(name, tool_input):
         return json.dumps(market_data_source.get_financials(tool_input.get("ticker", ticker)))
 
-    summary, _ = llm.run_tool_loop(FUNDAMENTALS_SYSTEM, f"Ticker: {ticker}", FUNDAMENTALS_TOOLS, executor, max_turns=3)
+    summary, _ = llm.run_tool_loop(
+        FUNDAMENTALS_SYSTEM, f"Ticker: {ticker}", FUNDAMENTALS_TOOLS, executor, max_turns=3
+    )
     bb.write(ticker, "fundamentals_summary", summary)
     bus.post(Message("FundamentalsAgent", ticker, "fundamentals_summary", {"summary": summary}))
     return summary
@@ -132,15 +178,16 @@ with ONLY 2-4 sentences."""
 
 
 def run_risk_agent(llm: LLMClient, ticker: str, bb: Blackboard, bus: MessageBus):
-    price_history = bb.read(ticker, "price_history_raw")
-    closes = [p["close"] for p in price_history["days"]]
-    daily_returns = [(closes[i] - closes[i-1]) / closes[i-1] for i in range(1, len(closes))]
-    vol = (sum((r - sum(daily_returns)/len(daily_returns))**2 for r in daily_returns) / len(daily_returns)) ** 0.5
+    price_history = bb.read(ticker, "price_history_raw") or {"days": []}
+    closes = [p["close"] for p in price_history.get("days", [])]
+    vol = compute_volatility(closes)
     bb.write(ticker, "computed_volatility", vol)
 
-    user = (f"Ticker: {ticker}\nComputed daily return std-dev (volatility): {vol:.4f}\n"
-            f"Market summary: {bb.read(ticker, 'market_summary')}\n"
-            f"Fundamentals summary: {bb.read(ticker, 'fundamentals_summary')}")
+    user = (
+        f"Ticker: {ticker}\nComputed daily return std-dev (volatility): {vol:.4f}\n"
+        f"Market summary: {bb.read(ticker, 'market_summary')}\n"
+        f"Fundamentals summary: {bb.read(ticker, 'fundamentals_summary')}"
+    )
     summary = llm.complete(RISK_SYSTEM, user, max_tokens=400)
     bb.write(ticker, "risk_summary", summary)
     bus.post(Message("RiskAgent", ticker, "risk_summary", {"summary": summary, "volatility": vol}))
@@ -158,18 +205,24 @@ and risk analysis below into a single recommendation. Respond with ONLY JSON:
 
 
 def run_portfolio_manager(llm: LLMClient, ticker: str, bb: Blackboard, bus: MessageBus):
-    user = (f"Ticker: {ticker}\n"
-            f"Market Data: {bb.read(ticker, 'market_summary')}\n"
-            f"Fundamentals: {bb.read(ticker, 'fundamentals_summary')}\n"
-            f"Risk: {bb.read(ticker, 'risk_summary')}")
+    user = (
+        f"Ticker: {ticker}\n"
+        f"Market Data: {bb.read(ticker, 'market_summary')}\n"
+        f"Fundamentals: {bb.read(ticker, 'fundamentals_summary')}\n"
+        f"Risk: {bb.read(ticker, 'risk_summary')}"
+    )
     text = llm.complete(PM_SYSTEM, user, max_tokens=500)
-    m = re.search(r"\{.*\}", text, re.DOTALL)
-    try:
-        rec = json.loads(m.group(0)) if m else None
-    except Exception:
-        rec = None
-    if rec is None:
-        rec = {"recommendation": "hold", "conviction": "low", "reasoning": text}
+    rec = extract_json_value(text)
+    if not isinstance(rec, dict) or rec.get("recommendation") not in ("buy", "hold", "sell"):
+        keep = rec.get("reasoning") if isinstance(rec, dict) else None
+        rec = {
+            "recommendation": "hold",
+            "conviction": "low",
+            "reasoning": str(keep) if keep else text,
+        }
+    if rec.get("conviction") not in ("low", "medium", "high"):
+        rec["conviction"] = "low"
+    rec["reasoning"] = str(rec.get("reasoning") or text)
     bb.write(ticker, "recommendation", rec)
     bus.post(Message("PortfolioManagerAgent", ticker, "recommendation", rec))
     return rec
@@ -179,8 +232,10 @@ def run_portfolio_manager(llm: LLMClient, ticker: str, bb: Blackboard, bus: Mess
 # Orchestration
 # ---------------------------------------------------------------------------
 
-def run_investment_analysis(ticker: str):
-    llm = LLMClient()
+
+def run_investment_analysis(ticker: str, llm: LLMClient | None = None):
+    ticker = normalize_ticker(ticker)
+    llm = llm or LLMClient()
     bb = Blackboard()
     bus = MessageBus()
 
@@ -191,17 +246,27 @@ def run_investment_analysis(ticker: str):
     rec = run_portfolio_manager(llm, ticker, bb, bus)
 
     print("\n" + "=" * 70)
-    print(f"FINAL RECOMMENDATION for {ticker}: {rec['recommendation'].upper()} "
-          f"(conviction: {rec['conviction']})")
+    print(
+        f"FINAL RECOMMENDATION for {ticker}: {rec['recommendation'].upper()} "
+        f"(conviction: {rec['conviction']})"
+    )
     print(rec["reasoning"])
     return rec, bb, bus
 
 
-if __name__ == "__main__":
-    ticker = sys.argv[1] if len(sys.argv) > 1 else "ACME"
-    rec, bb, bus = run_investment_analysis(ticker)
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[1])
+    parser.add_argument("ticker", nargs="?", default="ACME")
+    parser.add_argument("--output", default=str(Path(__file__).with_name("investment_result.json")))
+    args = parser.parse_args(argv)
+    ticker = normalize_ticker(args.ticker)
+    llm = LLMClient()
+    rec, bb, bus = run_investment_analysis(ticker, llm=llm)
 
     result = {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "mock_mode": llm.mock,
+        "model": llm.model,
         "ticker": ticker,
         "price_history": bb.read(ticker, "price_history_raw"),
         "financials": bb.read(ticker, "financials_raw"),
@@ -210,8 +275,14 @@ if __name__ == "__main__":
         "risk_summary": bb.read(ticker, "risk_summary"),
         "computed_volatility": bb.read(ticker, "computed_volatility"),
         "recommendation": rec,
-        "message_log": [{"sender": m.sender, "kind": m.kind, "content": m.content} for m in bus.log],
+        "message_log": [
+            {"sender": m.sender, "kind": m.kind, "content": m.content} for m in bus.log
+        ],
     }
-    with open("investment_result.json", "w") as f:
-        json.dump(result, f, indent=2)
-    print("\n[saved] investment_result.json (used by dashboard.py)")
+    Path(args.output).write_text(json.dumps(result, indent=2), encoding="utf-8")
+    print(f"\n[saved] {args.output} (used by dashboard.py)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
