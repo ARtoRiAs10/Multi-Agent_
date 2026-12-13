@@ -40,3 +40,9 @@ python agents.py ACME        # generates investment_result.json (or use the side
 streamlit run dashboard.py
 ```
 Then open the URL streamlit prints (usually http://localhost:8501).
+
+## Production notes (see ../AUDIT.md)
+- Shared, hardened LLM client now lives in `../shared/` (`llm_client.py` here
+  is a compatibility shim) — run from a full repo checkout.
+- Without `OPENROUTER_API_KEY` this runs in labelled mock mode; outputs carry
+  `mock_mode` metadata and are placeholders, not real results.
