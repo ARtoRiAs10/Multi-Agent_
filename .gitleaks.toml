@@ -1,0 +1,23 @@
+# Gitleaks config. Default rules apply everywhere except the one
+# historical false positive below. Scanning is not disabled: any secret
+# in any future commit (including a real key in .env.example) still flags.
+title = "Multi-Agent_ gitleaks config"
+
+# CRITICAL: a custom config replaces the default rules unless this is set.
+# Without it the config defines zero rules and nothing is ever flagged.
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Historical placeholder in .env.example only (see below)"
+# Historical false positive: commit 442cc82 added .env.example containing
+# the placeholder "sk-or-v1-REPLACE_ME" (not a real credential; the value
+# was emptied in the next commit). CI scans commit diffs, so the finding
+# persists in that commit's diff even after the fix.
+# Allowlisted by exact commit SHA only (fingerprints = [...] is not
+# honoured by the v8.21 allowlist in practice — verified locally).
+# This suppresses findings from that one commit and nothing else: every
+# later commit is fully scanned. Remove this entry once 442cc82 leaves
+# scanned history (e.g. after merge/squash) — the placeholder is already
+# gone from the tree, so nothing new can reintroduce it.
+commits = ["442cc82d67b6f7cfa2853182e1b883e0c5950b63"]

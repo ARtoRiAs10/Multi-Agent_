@@ -30,3 +30,6 @@ as reviewed results.
 - Dashboards: paths resolved relative to the dashboard file, subprocess with
   timeout + validated ticker, division-by-zero/empty-data guards.
 - Generated `*_result.json` files untracked and git-ignored.
+- Gitleaks false positive on the `.env.example` placeholder key: placeholder
+  removed (empty value = mock mode) and a narrowly-scoped allowlist added
+  for the historical placeholder; PR-comment permission warning fixed in CI.
